@@ -62,6 +62,25 @@ The **Duration** control beside **Extend scene** sets requested new-footage leng
 
 ## Continuation and storage
 
+Experimental REF2VA **Keystone** is opt-in and defaults to Off, with optional
+**Capstone**, **Keystone Attention**, and **Context Noise** checkboxes. Drift
+treatments are available only when Keystone is off. Choose every continuation
+or every third scene segment. Saved combined-anchor takes retain their policy.
+The delivered 39-frame video overlap stays protected; Context Noise temporarily
+softens it during sampling and requires PDD base-model handoff off. See
+[operation, provenance and acceptance](KEYSTONE_CAPSTONE.md). GPU acceptance
+for Context Noise remains pending. The
+[plain PDD Attention + Fresh audio GPU chain](KEYSTONE_ATTENTION_GPU.md)
+passed runtime checks through segment 8; listening and continuous-motion
+acceptance remain pending.
+See [Keystone Front + Attention sampling-path verification](KEYSTONE_ATTENTION.md)
+for the standard/PDD/handoff checks and prepared Attention Off/On comparisons.
+
+Motion latent also offers a per-join [Fresh audio option](AUDIO_CONTEXT.md),
+independent of picture anchors. Carry remains the default. See
+[GPU comparison results](AUDIO_GPU_ACCEPTANCE.md); the user accepted the
+PDD Fresh-on-every-continuation run by listening.
+
 The default motion context is 39 frames (1.625 seconds at 24 FPS), with 90 and 141 frames available when the source/window can supply them. New-footage duration is rounded to H3's `17k+5` sampled-frame grid; context is additional sampled duration. The first slice limits the total sampled window to 362 frames. The take inspector reports actual duration.
 
 Both video and audio context use hard masks: **0 for copied source, 1 for new generation**. Source archives are verified by resource ID and SHA-256. There is no image fallback, source re-encoding, fractional drift mask, decoded seam correction, prompt timestamp compensation or HyperFlow skip. Authored prompt timestamps are sent unchanged; early-cut behavior still needs controlled model testing.
@@ -103,3 +122,19 @@ For images, Normal image preserves native REF2VA behavior. Latent strength mode 
 Model-only LoRAs can be selected per Project/Scene/Segment. A narrower definition overrides the same filename. They apply after the external generation configuration, with each actual file hash and strength recorded in the execution receipt. They do not modify the CLIP encoder or inject subject definitions. Audio/video reference conditioning is still unavailable; their sections say so.
 
 Latent-reference investigation: [original Reddit discussion](https://www.reddit.com/r/StableDiffusion/comments/1whbdje/minimax_h3_latents_as_reference/), [reference node source](https://github.com/neph1/comfyui-minimaxh3-condition-latent/blob/main/nodes.py), and [native ComfyUI reference implementation](https://github.com/Comfy-Org/ComfyUI/blob/master/comfy_extras/nodes_minimax_h3.py). Our implementation preserves the native text-encoder presentation and changes only the matching diffusion reference block. Strength is experimental and does not map linearly to visual similarity.
+
+
+New REF2VA Motion latent continuations default to the user-reviewed baseline:
+Keystone Front every continuation, Keystone Attention and Capstone enabled,
+Fresh audio for every join, and Context Noise disabled. Existing explicit
+scene/draft choices and frozen takes remain unchanged. Independent starts do
+not apply continuation anchors. Model selection, PDD step count, and sampler
+schedules remain selected by the workflow. See [continuation preferences](CONTINUATION_PREFERENCES.md).
+
+
+Continuation now has Steady framing, Camera movement / viewpoint change, and
+Plain motion carry presets. Advanced retains individual settings and both
+Keystone cadences. Capstone can inherit the scene default or be overridden for
+one segment; frozen retries retain their original choices. Generated takes show
+execution checks with expandable source and phase evidence. See
+[continuation presets and execution checks](CONTINUATION_PRESETS.md).

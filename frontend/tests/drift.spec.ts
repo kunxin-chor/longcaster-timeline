@@ -182,3 +182,16 @@ test('missing protection evidence stops automatic acceptance',async({page})=>{
   await expect(page.getByRole('alert')).toContainText('protection evidence is missing');
   expect(f.accepted).toHaveLength(0);expect(f.submissions).toHaveLength(1);
 });
+
+
+test('anchor comparisons only prepare projects and require manual segment review',async({page})=>{
+ const f=await setup(page,true,7);
+ await page.getByLabel('Compare H3 Refine (separate comparison)',{exact:true}).uncheck();
+ await page.getByLabel('Compare Keystone + Capstone - every continuation (manual review)',{exact:true}).check();
+ await page.getByRole('button',{name:'Check baseline and configuration'}).click();
+ await page.getByRole('button',{name:'Prepare projects for manual review'}).click();
+ await expect(page.getByRole('button',{name:'Open keystone_every production'})).toBeVisible();
+ await page.clock.fastForward(180000);
+ expect(f.submissions).toHaveLength(0);
+ expect(f.accepted).toHaveLength(0);
+});

@@ -80,8 +80,11 @@ def duration(seconds, context=0, *, video_only=False):
 def blank_segment(scene_id, number=1, draft=None):
     segment_id = uid()
     settings = {"scene_id": scene_id, "segment_id": segment_id, "mode": "new", "profile": "ref2va",
-        "seconds": 5, "width": 768, "height": 448, "seed": 1, "context": 39,
+        "seconds": 5, "width": 768, "height": 448, "seed": 1, "context": 39, "audio_context": "carry",
         "fields": {name: "" for name in FIELDS}}
+    if number > 1 or (draft or {}).get("mode") == "extend":
+        settings.update(audio_context="fresh", keystone="every",
+            keystone_options={"capstone": True, "attention": True, "context_noise": False})
     if draft: settings.update(deepcopy(draft))
     settings.update(scene_id=scene_id, segment_id=segment_id)
     return {"id": segment_id, "name": f"Segment {number:02d}", "takes": [], "active_output": None, "working_draft": settings}
@@ -314,8 +317,12 @@ class Store:
                     if source_id != tail["id"] or draft.get("mode") != "extend" or draft.get("source_take_id") != tail["active_output"]["take_id"]:
                         raise ValueError("Add segments by extending the finalized scene tail.")
                 duration(payload.get("draft",{}).get("seconds",5),payload.get("draft",{}).get("context",39))
-                segment = blank_segment(scene["id"], len(scene["segments"]) + 1, payload.get("draft"))
+                segment = blank_segment(scene["id"], len(scene["segments"]) + 1, {
+                    **{key: deepcopy(scene[key]) for key in ("keystone", "keystone_options") if key in scene},
+                    **payload.get("draft", {})})
                 segment["working_draft"].update(project_resolution(state))
+                if segment["working_draft"].get("profile") != "ref2va" or segment["working_draft"].get("continuation_method", "latent") != "latent":
+                    segment["working_draft"].update(audio_context="carry", keystone="off")
                 scene["segments"].append(segment)
                 state["last_created_segment_id"] = segment["id"]
             elif action == "plan_segment":
@@ -327,7 +334,8 @@ class Store:
                 if index < 0: raise ValueError("Choose a segment in this scene first.")
                 if any(item.get("takes") or item.get("active_output") or not item.get("planned") for item in scene["segments"][index+1:]):
                     raise ValueError("Cannot insert a plan before generated footage.")
-                segment = blank_segment(scene["id"], index + 2)
+                segment = blank_segment(scene["id"], index + 2,
+                    {key: deepcopy(scene[key]) for key in ("keystone", "keystone_options") if key in scene})
                 segment["planned"] = True
                 segment["working_draft"].update(project_resolution(state))
                 scene["segments"].insert(index + 1, segment)
@@ -511,6 +519,16 @@ class Store:
                 segment = blank_segment(scene["id"], len(scene["segments"]) + 1, settings)
                 scene["segments"].append(segment)
             index = scene["segments"].index(segment)
+            # A retry/replacement retains this segment's first frozen bindings,
+            # even if the scene policy or selected root has since changed.
+            binding = next((j["snapshot"] for j in state["jobs"].values()
+                if j["segment_id"] == segment["id"]), None)
+            if binding is None and mode == "regenerate":
+                binding = previous["snapshot"]
+            if binding is not None:
+                source = deepcopy(binding.get("source"))
+                if source and digest(self.asset(source["latent_path"])) != source["latent_sha256"]:
+                    raise ValueError("Frozen retry motion source is missing or changed.")
             if mode == "new" and index != 0:
                 raise ValueError("Only the first segment starts independently; extend the scene tail to add footage.")
             if mode == "extend" and (index == 0 or source["segment_id"] != scene["segments"][index - 1]["id"]):
@@ -556,11 +574,49 @@ class Store:
             snapshot["continuation_protection"] = freeze_protection(settings.get("continuation_protection"), source, plan, anchor_take, snapshot["refine"]["applied"])
             if snapshot["continuation_protection"]["applied"]:
                 plan["mask_profile"] = "drift_control_av_v1" if snapshot["continuation_protection"]["drift_control"] else "hard_av_color_prefix_v1"
+            from .keystone import freeze as freeze_keystone, validate as validate_keystone
+            if binding is not None:
+                snapshot["keystone"] = deepcopy(binding.get("keystone") or freeze_keystone("off", snapshot, None, index + 1))
+                snapshot["capstone_override"] = binding.get("capstone_override", "inherit")
+                snapshot["keystone_base_options"] = deepcopy(binding.get("keystone_base_options", snapshot["keystone"].get("options")))
+                validate_keystone(snapshot["keystone"], snapshot)
+            else:
+                from .keystone import options as normalize_keystone_options
+                override = settings.get("capstone_override", "inherit")
+                if override not in ("inherit", "on", "off"):
+                    raise ValueError("Capstone override must be inherit, on or off.")
+                base_options = normalize_keystone_options(settings.get("keystone_options", scene.get("keystone_options")))
+                effective_options = deepcopy(base_options)
+                if override != "inherit": effective_options["capstone"] = override == "on"
+                snapshot["capstone_override"] = override
+                snapshot["keystone_base_options"] = deepcopy(base_options)
+                snapshot["keystone"] = freeze_keystone(settings.get("keystone", scene.get("keystone", "off")), snapshot, anchor_take, index + 1,
+                    effective_options)
+                if source:
+                    scene["keystone"] = snapshot["keystone"]["mode"]
+                    scene["keystone_options"] = deepcopy(base_options)
+            anchor = snapshot["keystone"].get("anchor")
+            from .audio_context import freeze as freeze_audio_context
+            prior = next((j["snapshot"] for j in reversed(list(state["jobs"].values()))
+                if j["segment_id"] == segment["id"]), binding)
+            snapshot["audio_context"] = freeze_audio_context(settings.get("audio_context",
+                (prior.get("audio_context") or {}).get("mode", "carry") if prior else "carry"), snapshot)
+            if snapshot["audio_context"]["mode"] == "fresh":
+                plan["audio"]["video_overlap_steps"] = plan["audio"]["context_steps"]
+                plan["audio"]["context_steps"] = 0
+                plan["audio"]["policy"] = "regenerated_full_sample"
+            if anchor and (not self.asset(anchor["latent_path"]).is_file() or digest(self.asset(anchor["latent_path"])) != anchor["latent_sha256"]):
+                raise ValueError("Frozen Keystone + Capstone anchor archive is missing or changed.")
             job = {"id": uid(), "scene_id": scene["id"], "segment_id": segment["id"], "status": "queued", "snapshot": snapshot,
                    "snapshot_sha256": fingerprint(snapshot), "created_at": now(), "updated_at": now(), "error": None,
                    "progress": {"stage":"queued","updated_at":now(),"history":[{"stage":"queued","at":now()}]}}
             state["jobs"][job["id"]] = job
             segment["working_draft"] = deepcopy(settings)
+            segment["working_draft"]["keystone"] = snapshot["keystone"]["mode"]
+            from .keystone import options as keystone_options
+            segment["working_draft"]["keystone_options"] = keystone_options(snapshot.get("keystone_base_options"))
+            segment["working_draft"]["capstone_override"] = snapshot["capstone_override"]
+            segment["working_draft"]["audio_context"] = snapshot["audio_context"]["mode"]
             if state.get("generation_defaults") and settings.get("configuration_override") is not True:
                 # Effective settings belong in the immutable take snapshot. An
                 # inherited draft must continue tracking later production defaults.

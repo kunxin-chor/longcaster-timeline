@@ -35,6 +35,14 @@ def check_context(sampled, expected, receipt):
         "rtol": 8 * torch.finfo(torch.float32).eps, "atol": 8 * torch.finfo(torch.float32).eps,
         "comparison": "Exact equality recorded separately; fp32 tolerance allows native audio scale round-trip."}
     for name, before, after in zip(("video", "audio"), expected, actual):
+        if name == "audio" and receipt.get("audio_context_mode") == "fresh":
+            audio = streams[1]
+            finite = bool(torch.isfinite(audio).all().item()) and list(audio.shape) == receipt["original_audio_shape"]
+            result["streams"][name] = {"status": "regenerated", "shape": list(audio.shape),
+                "finite": finite, "protected_values": 0, "protected_span": [0, 0],
+                "regenerated_span": [0, int(audio.shape[-1])],
+                "comparison": "No predecessor audio equality required; regenerated across the full sample."}
+            continue
         compatible = tuple(before.shape) == tuple(after.shape)
         finite = compatible and bool(torch.isfinite(after).all().item())
         reference = before.to(device=after.device, dtype=after.dtype)
@@ -44,7 +52,7 @@ def check_context(sampled, expected, receipt):
             "preserved_within_fp32_tolerance": preserved,
             "max_abs_error": float((reference - after).abs().max().item()) if finite and after.numel() else None,
             "protected_values":after.numel()}
-    result["passed"] = all(stream["preserved_within_fp32_tolerance"] for stream in result["streams"].values())
+    result["passed"] = all(stream["finite"] if stream.get("status") == "regenerated" else stream["preserved_within_fp32_tolerance"] for stream in result["streams"].values())
     return result
 
 

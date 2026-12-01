@@ -15,6 +15,8 @@ def report(store):
         takes.append({"take_id": take["id"], "scene_id": take["scene_id"], "segment_id": take["segment_id"],
             "source_take_id": source.get("id"), "source_sha256": source.get("latent_sha256"),
             "continuation_method": snap.get("continuation_method", "latent"), "source_conditioning": receipt.get("source"),
+            "keystone": receipt.get("keystone", {"mode": "off", "applied": False}),
+            "audio_context": receipt.get("audio_context", {"mode": "carry"}),
             "latent_sha256": take["latent_sha256"], "plan": take["plan"],
             "configuration": (snap.get("configuration") or {}).get("name", "Direct canvas inputs"),
             "context_check": receipt.get("continuation_check"), "sampling_seconds": receipt.get("sampling_seconds"), "refinement_seconds": receipt.get("refinement_seconds"), "total_sampling_seconds": receipt.get("total_sampling_seconds"), "refine": receipt.get("refine"), "cuda_memory": receipt.get("cuda_memory"),

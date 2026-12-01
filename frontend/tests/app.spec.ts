@@ -58,6 +58,7 @@ async function fixture(page:Page,empty=false,configurations:any[]=[],initialRout
  return {switches:live,error:(window as any).testSwitchError||''};
  };}}, {choices:configurations,switches});
   await page.exposeFunction('testSubmit',async(data:Record<string,unknown>)=>{submitted.push(data);});
+  await page.route('**/longcaster-timeline/capabilities',route=>route.fulfill({json:{capstone_override:1,audio_context:1,keystone:2,keystone_attention:1,pdd_warmup:2,image_continuation:4,image_motion:1,video_continuation:1}}));
   await page.route('**/longcaster-timeline/anti-burn',route=>route.fulfill({json:{available:false,warning:'Anti-Burn LoRA not found. Install h3_antiburn_universal_v1.safetensors in models/loras.'}}));
   await page.route('**/longcaster-timeline/loras',route=>route.fulfill({json:{filenames:['style.safetensors','motion.safetensors']}}));
   await page.route('**/longcaster-timeline/projects**',async route=>{
@@ -520,7 +521,7 @@ test('named configurations can be changed between takes and are recorded with ea
   const first=finish(p.scenes[0].segments[0].id);
   await expect(selector).toBeEnabled();
   await selector.selectOption('baseline');
-  await page.getByRole('button',{name:'Generate first segment',exact:true}).click();
+  await page.getByRole('button',{name:'Generate replacement',exact:true}).click();
   await expect.poll(()=>submitted.length).toBe(2);
   expect((submitted[1].configuration as any).name).toBe('REF2VA baseline');
   expect(first.snapshot.configuration?.name).toBe('PDD 8 steps');
@@ -623,7 +624,7 @@ test('generation process shows real stages and keeps decoding active after sampl
   await expect(page.getByRole('button',{name:'Finishing preview',exact:true})).toBeDisabled();
   job.progress={stage:'complete'};p.revision++;
   await expect(status).toContainText('Completed');
-  await expect(page.getByRole('button',{name:'Generate first segment',exact:true})).toBeEnabled();
+  await expect(page.getByRole('button',{name:'Generate replacement',exact:true})).toBeEnabled();
 });
 
 
@@ -1066,6 +1067,7 @@ test('seam frame correction freezes the requested offset and offers a review-onl
  await expect(page.getByRole('button',{name:'Extend scene',exact:true})).toBeEnabled();
  await page.getByRole('button',{name:'Extend scene',exact:true}).click();
  await openAdvanced(page);
+ await page.getByLabel('Continuation preset',{exact:true}).selectOption('plain');
  await expect(control).toBeEnabled();await expect(control).toHaveValue('0');
  await control.selectOption('4');
  await page.getByLabel('Generation prompt',{exact:true}).fill('[Shot 1] The action continues.');
@@ -1115,6 +1117,7 @@ test('Anti-Burn scene inheritance, independent skip, missing file guard and segm
  await page.locator('.anti-burn-disclosure>summary').click();
  await page.getByLabel('Segment Anti-Burn',{exact:true}).selectOption('off');
  await expect(generate).toBeEnabled();
+ await page.getByLabel('Continuation preset',{exact:true}).selectOption('plain');
  await page.getByLabel('Segment Anti-Burn',{exact:true}).selectOption('on');
  await page.route('**/longcaster-timeline/anti-burn',route=>route.fulfill({json:{available:true,filename:'h3_antiburn_universal_v1.safetensors'}}));
  await page.getByRole('button',{name:'Refresh Anti-Burn availability'}).click();
@@ -1135,6 +1138,7 @@ test('continuation protection is explicit and cannot stack with H3 Refine',async
   await page.getByRole('button',{name:'Finalize selected take',exact:true}).click();
   await page.getByRole('button',{name:'Extend scene',exact:true}).click();
   await openAdvanced(page);
+  await page.getByLabel('Continuation preset',{exact:true}).selectOption('plain');
   const protection=page.getByLabel('Drift treatment',{exact:true});
   const refine=page.getByLabel('Enable refinement',{exact:true});
   await expect(protection).toHaveValue('off');
@@ -1158,4 +1162,23 @@ test('short sources can choose image continuation without latent context',async(
  await expect(page.getByLabel('Motion and audio context',{exact:true})).toHaveCount(0);
  await expect(page.getByLabel('Carry motion',{exact:true})).toBeVisible();
  await expect(page.getByRole('button',{name:'Generate segment',exact:true})).toBeEnabled();
+});
+
+
+test('camera-shot Capstone override resets to scene inheritance on the next extension',async({page})=>{
+ const {p,finish}=await fixture(page);
+ finish(p.scenes[0].segments[0].id);
+ await page.getByRole('button',{name:'Finalize selected take',exact:true}).click();
+ await page.getByRole('button',{name:'Extend scene',exact:true}).click();
+ await page.getByLabel('Continuation preset',{exact:true}).selectOption('camera');
+ await expect(page.getByLabel('Capstone for this segment',{exact:true})).toHaveValue('off');
+ await page.getByRole('button',{name:'Generate segment',exact:true}).click();
+ await expect.poll(()=>Object.values(p.jobs).length).toBe(1);
+ expect((Object.values(p.jobs)[0] as any).snapshot.capstone_override).toBe('off');
+ const child=finish(p.scenes[0].segments[1].id);
+ await page.getByRole('button',{name:'Finalize selected take',exact:true}).click();
+ await page.getByRole('button',{name:'Extend scene',exact:true}).click();
+ await expect(page.getByLabel('Capstone for this segment',{exact:true})).toHaveValue('inherit');
+ await expect(page.getByLabel('Continuation preset',{exact:true})).toHaveValue('steady');
+ expect(p.takes[child.id]).toBeDefined();
 });

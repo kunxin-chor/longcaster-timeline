@@ -94,26 +94,54 @@ def prepare(api, store, snapshot):
     if descriptor["id"] != source["latent_resource_id"]:
         raise ValueError("Loaded latent resource differs from the frozen source.")
     api.validate_h3_continuation_compatibility(contract)
-    result = api.build_h3_continuation_handover(latent, source_origin=contract["origin"],
+    fresh = (snapshot.get("audio_context") or {}).get("mode", "carry") == "fresh"
+    import torch
+    handover_source = latent
+    if fresh:
+        # The reviewed MMH3 adapter rejects zero audio-handover frames. Supply
+        # a disposable ZERO audio stream of the same geometry, never old audio,
+        # then release its mask over the full target. Keep native time mapping.
+        source_video, source_audio = latent["samples"].unbind()
+        handover_source = {**latent, "samples": type(latent["samples"])((source_video, torch.zeros_like(source_audio)))}
+    result = api.build_h3_continuation_handover(handover_source, source_origin=contract["origin"],
         target_frames=snapshot["plan"]["sampled_frames"], video_handover_frames=snapshot["plan"]["context_frames"],
         audio_handover_frames=snapshot["plan"]["context_frames"], audio_feather_frames=0,
         target_width=snapshot["width"], target_height=snapshot["height"])
     if "noise_mask" not in result.latent: raise RuntimeError("MH3 did not prepare per-stream masks.")
-    import torch
+    if fresh:
+        video_mask, audio_mask = result.latent["noise_mask"].unbind()
+        result.latent["noise_mask"] = type(result.latent["noise_mask"])((video_mask, torch.ones_like(audio_mask)))
     masks = result.latent["noise_mask"].unbind()
     streams = result.latent["samples"].unbind()
     source_streams = latent["samples"].unbind()
     c = snapshot["plan"]["context_frames"]
-    video_t = 2 + 5 * ((c - 5) // 17); audio_t = c * 40 // 24
+    video_t = 2 + 5 * ((c - 5) // 17); audio_t = 0 if fresh else c * 40 // 24
+    if fresh:
+        from .audio_context import require_fresh_masks
+        require_fresh_masks(result.latent)
+        if torch.count_nonzero(streams[1]).item():
+            raise RuntimeError("Fresh audio initialization contains nonzero audio; refusing copied predecessor context.")
     if len(masks) != 2 or not torch.all(masks[0][:, :, :video_t] == 0) or not torch.all(masks[1][..., :audio_t] == 0):
         raise RuntimeError("Protected source mask does not equal zero.")
     if not torch.all(masks[0][:, :, video_t:] == 1) or not torch.all(masks[1][..., audio_t:] == 1):
         raise RuntimeError("New generation mask does not equal one.")
-    if not torch.equal(streams[0][:, :, :video_t], source_streams[0][:, :, -video_t:]) or not torch.equal(streams[1][..., :audio_t], source_streams[1][..., -audio_t:]):
+    if not torch.equal(streams[0][:, :, :video_t], source_streams[0][:, :, -video_t:]) or (audio_t and not torch.equal(streams[1][..., :audio_t], source_streams[1][..., -audio_t:])):
         raise RuntimeError("Prepared context does not exactly match original source tensors.")
+    handover = result.plan.to_dict()
+    if fresh:
+        handover.update(audio_handover_frames=0, copied_audio_t=0,
+            audio_initialization="zero_surrogate_source_full_audio_mask_released")
     return result.latent, {"source_take_id": source["id"], "source_sha256": digest(path), "source_resource_id": descriptor["id"],
-        "source_contract": contract, "handover": result.plan.to_dict(), "mask": "hard_av_v1", "video_context_steps": video_t,
-        "audio_context_steps": audio_t, "source_tail_exact_before_sampling": True}
+        "source_contract": contract, "handover": handover, "mask": "hard_av_v1", "video_context_steps": video_t,
+        "audio_context_steps": audio_t, "source_tail_exact_before_sampling": True,
+        "predecessor_audio_copied": not fresh,
+        "audio_context_mode": "fresh" if fresh else "carry",
+        "original_audio_shape": list(streams[1].shape),
+        "protected_video_frames": [0, c], "protected_audio_frames": [0, 0 if fresh else c],
+        "delivery_audio_start_samples_48khz": c * 2000,
+        "protected_video_latents": [0, video_t], "protected_audio_latents": [0, audio_t],
+        "regenerated_audio_latents": [0 if fresh else audio_t, int(streams[1].shape[-1])],
+        "audio_delivery": snapshot["plan"]["audio"], "delivery_frames": snapshot["plan"]["delivery"]}
 
 
 def mask_capability(model):
@@ -299,6 +327,8 @@ def execute(root, project_id, job_id, model, sampler, sigmas, clip, video_vae, a
             image_receipt.update(motion_history=True,motion_context=source_receipt)
             atomic_json(store.asset(f"diagnostics/{job_id}/image-continuation.json"),image_receipt)
         if snapshot["source"] and continuation == "latent":
+            from .audio_context import freeze as freeze_audio_context
+            freeze_audio_context((snapshot.get("audio_context") or {}).get("mode"), snapshot)
             store.stage(job_id,"preparing_continuation")
             mask_capability(model)
             latent, source_receipt = prepare(api, store, snapshot)
@@ -318,6 +348,13 @@ def execute(root, project_id, job_id, model, sampler, sigmas, clip, video_vae, a
             source_receipt["preservation_reference"] = protection_receipt.get("preservation_reference","original_source_prefix")
         from .continuation_evidence import capture_context, check_context
         expected_context = capture_context(latent, source_receipt) if source_receipt else None
+        from .keystone import prepare as prepare_keystone, install_sampling_models, finish as finish_keystone
+        latent, keystone_state, keystone_receipt = prepare_keystone(api, store, snapshot, latent)
+        sampling_model, warmup = install_sampling_models(sampling_model, warmup, keystone_state, keystone_receipt)
+        if (snapshot.get("audio_context") or {}).get("mode") == "fresh":
+            from .audio_context import require_fresh_masks
+            require_fresh_masks(latent)
+            latent = {**latent, "longcaster_audio_context": "fresh"}
         if store.cancelled(job_id): raise RuntimeError("Generation cancelled before sampling.")
         LOG.info("LongCaster Timeline job=%s source=%s context=%s references=%s continuation=%s drift=%s", job_id,
                  (snapshot["source"] or {}).get("id"), snapshot["plan"]["context_frames"], consumed, continuation, snapshot.get("drift", "off"))
@@ -331,6 +368,7 @@ def execute(root, project_id, job_id, model, sampler, sigmas, clip, video_vae, a
             sampled = SamplerCustomAdvanced.execute(RandomNoise.execute(snapshot["seed"])[0], BasicGuider.execute(sampling_model, positive)[0], sampler, sigmas, latent)[0]
         if torch.cuda.is_available(): torch.cuda.synchronize()
         sampling_seconds = time.perf_counter() - sampling_started
+        sampled = finish_keystone(sampled, keystone_state, keystone_receipt, ("base", "pdd") if warmup else ("single",))
         validate_protection(protection_receipt)
         if warmup is not None and protection_receipt.get("drift_control"):
             if protection_receipt.get("phase_mask_calls") != {"base":8,"pdd":2} or protection_receipt.get("split_handoff_calls") != 1:
@@ -358,23 +396,29 @@ def execute(root, project_id, job_id, model, sampler, sigmas, clip, video_vae, a
         if mask_receipt is not None:refine_receipt['person_mask']=mask_receipt
         continuation_check = check_context(sampled, expected_context, source_receipt) if source_receipt else None
         if continuation_check:
+            keystone_receipt["protected_av_context_passed"] = continuation_check["passed"]
             continuation_check["policy"] = snapshot["plan"]["mask_profile"]
             continuation_check["reference"] = protection_receipt.get("preservation_reference","original_source_prefix")
             atomic_json(store.asset(f"diagnostics/{job_id}/continuation.json"), continuation_check)
             if not continuation_check["passed"]:
+                if keystone_receipt.get("applied") or (snapshot.get("audio_context") or {}).get("mode") == "fresh":
+                    raise RuntimeError("Continuation failed original protected context verification; refusing to save.")
                 LOG.error("Sampler changed protected continuation context. Saving the take for diagnosis; finalization is blocked.")
         del expected_context
         if snapshot["source"] and digest(store.asset(snapshot["source"]["latent_path"])) != snapshot["source"]["latent_sha256"]:
             raise RuntimeError("Source archive changed while sampling.")
         store.stage(job_id,"saving_latent")
+        anchor = keystone_receipt.get("anchor")
+        if anchor and digest(store.asset(anchor["latent_path"])) != anchor["latent_sha256"]:
+            raise RuntimeError("Frozen Keystone + Capstone archive changed while sampling.")
         take_id = uid(); archive = store.asset(f"takes/{take_id}/original.mmh3")
         archive.parent.mkdir(parents=True, exist_ok=True)
-        clean = {key: value for key, value in sampled.items() if key != "noise_mask"}
+        clean = {key: value for key, value in sampled.items() if key not in ("noise_mask", "longcaster_audio_context")}
         packet = api.MMH3Media.create(name=f"LongCaster Timeline {take_id}", generation={"task": snapshot["profile"], "prompt": prompt,
             "seed": snapshot["seed"], "frames": snapshot["plan"]["sampled_frames"]})
-        receipt = {"version": 1, "model_class": type(model.model).__name__, "sampler": type(sampler).__name__, "sigma_values": schedule,
+        receipt = {"version": 1, "audio_context": {**snapshot.get("audio_context", {"mode":"carry"}), "effective": source_receipt}, "model_class": type(model.model).__name__, "sampler": type(sampler).__name__, "sigma_values": schedule,
             "continuation_check": continuation_check, "decode_edge": snapshot.get("decode_edge", {"policy":"off","frames":0}), "sampling_seconds": sampling_seconds, "refinement_seconds": refine_receipt["seconds"], "total_sampling_seconds": sampling_seconds + refine_receipt["seconds"], "cuda_memory": runtime_memory,
-            "pdd_warmup": warmup_receipt, "continuation_protection": protection_receipt, "refine": refine_receipt, "source": image_receipt or source_receipt, "continuation_method": continuation, "ref_image_size": snapshot.get("ref_image_size", "match"), "loras":lora_receipt, "anti_burn":anti_burn_receipt, "configuration": snapshot.get("configuration"), "references": consumed, "upstream": sanitized(graph), "torch": torch.__version__,
+            "keystone": keystone_receipt, "pdd_warmup": warmup_receipt, "continuation_protection": protection_receipt, "refine": refine_receipt, "source": image_receipt or source_receipt, "continuation_method": continuation, "ref_image_size": snapshot.get("ref_image_size", "match"), "loras":lora_receipt, "anti_burn":anti_burn_receipt, "configuration": snapshot.get("configuration"), "references": consumed, "upstream": sanitized(graph), "torch": torch.__version__,
             "native_recipe":getattr(model,"get_attachment",lambda key:None)(OMNI_ATTACHMENT), "mh3_revision": api.longcaster_dependency["git_revision"], "mh3_compatibility": api.longcaster_dependency,
             "model_family_contracts": contracts, "model_sources": sources, "auto_frame": False, "prompt_timing": "authored"}
         packet = packet.set_extension_value("longcaster_timeline", "take", {"take_id": take_id, "snapshot": snapshot, "receipt": receipt})

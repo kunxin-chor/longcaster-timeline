@@ -7,11 +7,12 @@ from .configuration import configuration_difference
 
 TREATMENTS = ("control", "h3_refine")
 PROTECTION_TREATMENTS = ("drift_control", "color_stable", "drift_color")
+ANCHOR_TREATMENTS = ("keystone_every", "keystone_third")
 
 
 def treatment_selection(value=None):
     if value is None: return ["h3_refine"]  # Older comparison clients.
-    if not isinstance(value,list) or not value or len(value)>4 or any(not isinstance(v,str) or v not in ("h3_refine",*PROTECTION_TREATMENTS) for v in value) or len(set(value))!=len(value):
+    if not isinstance(value,list) or not value or len(value)>4 or any(not isinstance(v,str) or v not in ("h3_refine",*PROTECTION_TREATMENTS,*ANCHOR_TREATMENTS) for v in value) or len(set(value))!=len(value):
         raise ValueError("Select one or more distinct supported comparison treatments.")
     return list(value)
 
@@ -52,7 +53,7 @@ def experiment_plan(source, scene_id, count=4, generation_configuration=None, re
             raise ValueError("Baseline selected takes do not form one continuous finalized chain.")
         if configuration_difference(configuration, snap.get("configuration")):
             raise ValueError("Baseline continuations use different configurations; choose a controlled baseline.")
-        if (snap.get("anti_burn") or {}).get("applied") or (snap.get("refine") or {}).get("applied") or (snap.get("continuation_protection") or {}).get("applied") or (snap.get("decode_edge") or {}).get("frames"):
+        if (snap.get("keystone") or {}).get("mode", "off") != "off" or (snap.get("anti_burn") or {}).get("applied") or (snap.get("refine") or {}).get("applied") or (snap.get("continuation_protection") or {}).get("applied") or (snap.get("decode_edge") or {}).get("frames"):
             raise ValueError("Use an untreated baseline without Anti-Burn, refinement, continuation protection or seam correction.")
         if effective_loras(state, scene_id, segment["id"]) != snap.get("loras", []):
             raise ValueError("Baseline LoRA settings have changed since generation. Restore them before comparison.")
@@ -67,8 +68,10 @@ def experiment_plan(source, scene_id, count=4, generation_configuration=None, re
                 "decode_edge_frames": 0, "anti_burn": {"mode": "off"}}})
         previous = take
     selected = [deepcopy(steps[min(i, len(steps)-1)]) for i in range(count)]
-    if any(t in PROTECTION_TREATMENTS for t in treatments) and any(s["settings"]["context"]!=39 for s in selected):
+    if any(t in (*PROTECTION_TREATMENTS, *ANCHOR_TREATMENTS) for t in treatments) and any(s["settings"]["context"]!=39 for s in selected):
         raise ValueError("Drift Control and Color Stable comparisons currently require a 39-frame context.")
+    if any(t in ANCHOR_TREATMENTS for t in treatments) and configuration["profile"] != "ref2va":
+        raise ValueError("Keystone + Capstone comparisons require REF2VA.")
     from .configuration import freeze_configuration
     selected_configuration = freeze_configuration(generation_configuration) if generation_configuration is not None else configuration
     if selected_configuration["profile"] != root["snapshot"]["profile"]:
@@ -155,6 +158,10 @@ def _create_arm(source, original, plan, treatment, group_id):
     seed_segment = deepcopy(scene["segments"][0]);seed_segment["takes"] = [root["id"]]
     seed_segment["working_draft"] = {};scene["segments"] = [seed_segment]
     scene["anti_burn"] = {"enabled": False, "strength": .5}
+    scene["keystone"] = "every" if treatment == "keystone_every" else "every_third" if treatment == "keystone_third" else "off"
+    # These named historical comparison arms explicitly test both anchors.
+    # Do not inherit optional attention/noise from the baseline's current UI.
+    scene["keystone_options"] = {"capstone": True, "attention": False, "context_noise": False}
     result = {**deepcopy(original), "id": target.path.name,
         "name": f'{original["name"][:80]} — {treatment}', "revision": 1,
         "created_at": now(), "updated_at": now(), "scenes": [scene], "jobs": {}, "takes": {root["id"]: root}}
@@ -165,7 +172,7 @@ def _create_arm(source, original, plan, treatment, group_id):
         segment_id = uid()
         draft = {**deepcopy(step["settings"]), "scene_id": scene["id"], "segment_id": segment_id,
             "source_segment_id": scene["segments"][-1]["id"], "mode": "extend",
-            "configuration_override": True, "refine": {"enabled": treatment == "h3_refine", "steps": 2},
+            "configuration_override": True, "keystone": scene["keystone"], "keystone_options": deepcopy(scene["keystone_options"]), "refine": {"enabled": treatment == "h3_refine", "steps": 2},
             "continuation_protection": treatment if treatment in PROTECTION_TREATMENTS else "off"}
         scene["segments"].append({"id": segment_id, "name": f"Segment {index:02d}", "takes": [],
             "active_output": None, "working_draft": draft, "planned": True})

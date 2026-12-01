@@ -4,6 +4,7 @@ Adapter for Jalen-Brunson/ComfyUI-MiniMax-H3-PDD-Acc. Uses that loaded pack's
 warmup_schedule and verified patch ancestry; never guesses a base checkpoint.
 """
 import inspect
+from functools import wraps
 import sys
 import time
 import uuid
@@ -140,7 +141,9 @@ def prepare(model, sigmas, setting=None, *, sampler=None, incompatible=False):
             report[stage+'_calls'] += 1
             report[stage+'_sigma_trace'].append(float(timestep.flatten()[0])/1000)
             return callback(executor,*args,**kwargs) if callback else executor(*args,**kwargs)
-        return tracked
+        # Preserve the upstream hook identity for composition checks (including
+        # Keystone + Capstone) while retaining our phase call accounting.
+        return wraps(callback)(tracked) if callback is not None else tracked
     base.add_wrapper_with_key(kind, 'longcaster_pdd_warmup_trace', tracking('base'))
     pdd.wrappers[kind][KEY] = [tracking('pdd', original)]
     report.update(applied=True, reason='runtime_pdd_detected', removed_trunk_patch_entries=removed,
@@ -159,6 +162,9 @@ def sample(prepared, report, conditioning, sampler, latent, seed, cancelled=lamb
     report['handoff_policy'] = ('drift_control_preserve_boundary_state_and_restore_reference'
                                 if dynamic_context else 'restore_zero_mask_reference')
     def phase(model, noise, schedule, label):
+        if latent.get('longcaster_audio_context') == 'fresh':
+            from .audio_context import require_fresh_masks
+            require_fresh_masks(work)
         if cancelled(): raise RuntimeError('Generation cancelled before PDD '+label+'.')
         stage('warming_up' if label=='base' else 'sampling')
         if torch.cuda.is_available(): torch.cuda.synchronize()
@@ -199,7 +205,13 @@ def sample(prepared, report, conditioning, sampler, latent, seed, cancelled=lamb
         work['noise_mask']=masks[0] if tensor else type(mask)(masks)
         report['handoff_clean_context_restored']=True
         report['handoff_protected_values']=counts
+        if latent.get('longcaster_audio_context') == 'fresh' and counts[1] != 0:
+            raise RuntimeError('Fresh audio cannot restore protected audio at PDD handoff.')
     output=phase(pdd,DisableNoise.execute()[0],sigmas[split:],'pdd')
+    if latent.get('longcaster_audio_context') == 'fresh':
+        report['audio_context_mode'] = 'fresh'
+        report['audio_restored_values'] = 0
+        report['audio'] = 'regenerated_full_sample_both_phases'
     if dynamic_context:
         # The upstream SAMPLER_SAMPLE wrapper restores the original clean
         # reference while reconstructing the exact partial boundary state.

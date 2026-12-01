@@ -286,7 +286,7 @@ async def download_export(request):
 
 
 async def capabilities(request):
-    return web.json_response({"pdd_warmup":2,"pdd_warmup_modes":["off","auto"],"pdd_warmup_protection":1,"pdd_warmup_refine":1,"image_continuation":4,"image_motion":1,"video_continuation":1})
+    return web.json_response({"capstone_override":1,"audio_context":1,"keystone":2,"keystone_attention":1,"pdd_warmup":2,"pdd_warmup_modes":["off","auto"],"pdd_warmup_protection":1,"pdd_warmup_refine":1,"image_continuation":4,"image_motion":1,"video_continuation":1})
 
 
 def register():

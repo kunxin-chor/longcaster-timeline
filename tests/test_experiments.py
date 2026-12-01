@@ -160,3 +160,22 @@ class ExperimentTests(unittest.TestCase):
         self.assertEqual(self.source.load()["jobs"],{})
         for value in ([],["unknown"],["drift_color","drift_color"],"drift_color"):
             with self.assertRaises(ValueError):experiment_plan(self.source,self.scene["id"],1,treatments=value)
+
+    def test_anchor_comparison_shares_root_and_prepares_seven_manual_steps(self):
+        before = self.source.manifest.read_bytes()
+        result = create_comparison(self.source, self.scene['id'], 7, self.data['revision'],
+            treatments=['keystone_every', 'keystone_third'])
+        self.assertEqual([a['treatment'] for a in result['projects']], ['control', 'keystone_every', 'keystone_third'])
+        for arm, mode in zip(result['projects'], ['off', 'every', 'every_third']):
+            target = Store(self.temp.name, arm['id']); state = target.load()
+            self.assertEqual(state['jobs'], {})
+            self.assertEqual(list(state['takes']), [result['plan']['seed_take_id']])
+            self.assertEqual(len(state['scenes'][0]['segments']), 8)
+            self.assertEqual(state['scenes'][0]['keystone'], mode)
+            for segment in state['scenes'][0]['segments'][1:]:
+                draft = segment['working_draft']
+                self.assertEqual(draft['keystone'], mode)
+                self.assertEqual(draft['continuation_protection'], 'off')
+                self.assertFalse(draft['refine']['enabled'])
+                self.assertEqual(draft['anti_burn']['mode'], 'off')
+        self.assertEqual(self.source.manifest.read_bytes(), before)
