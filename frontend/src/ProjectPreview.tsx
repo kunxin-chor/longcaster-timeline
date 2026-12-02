@@ -64,10 +64,17 @@ export function ProjectPreview({sceneId,project,draftTakeId,videoRef,seek,onPosi
   function applyExternalSeek(){
     if(!seek||!movie||movie.status!=="ready"||!videoRef.current||!queue.current)return;
     const token=`${movie.key}:${seek.serial}`;if(appliedSeek.current===token)return;
-    const range=movie.entries.find(entry=>entry.scene_id===seek.sceneId&&(entry.take_id===seek.takeId||entry.segment_id===seek.segmentId));
+    const candidates=movie.entries.filter(entry=>entry.scene_id===seek.sceneId&&(entry.take_id===seek.takeId||entry.segment_id===seek.segmentId));
+    let frame=Math.max(0, Math.round(seek.time*24));
+    const range=candidates.find(entry=>{
+      const length=entry.end_frame-entry.start_frame;
+      if(frame<length)return true;
+      frame-=length;
+      return false;
+    })||candidates.at(-1);
     if(!range)return;
     appliedSeek.current=token;
-    const target=(range.start_frame+Math.min(range.end_frame-range.start_frame-1,Math.max(0,Math.round(seek.time*24))))/24;
+    const target=(range.start_frame+Math.min(range.end_frame-range.start_frame-1,frame))/24;
     videoRef.current.pause();requestSeek(target);setPosition(target);
   }
   useEffect(applyExternalSeek,[seek,movie?.key,movie?.status]);

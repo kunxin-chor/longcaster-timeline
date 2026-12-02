@@ -70,6 +70,9 @@ def apply_ownership(store, data, entries):
         child["join_correction"] = {**policy, "status": "not_applicable", "reason": "Frozen source is not the preceding reviewed take."}
         if not parent or parent["scene_id"] != child["scene_id"] or parent["take_id"] != frozen_source.get("id"):
             continue
+        if parent.get("edited") or child.get("edited"):
+            child["join_correction"]["reason"] = "Slice edits change the original join boundaries."
+            continue
         c = take["plan"]["context_frames"]
         if (isinstance(d, bool) or not isinstance(d, int) or not 1 <= d <= min(8, c, parent["frames"])
                 or parent["latent_sha256"] != frozen_source.get("latent_sha256")

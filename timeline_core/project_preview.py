@@ -50,12 +50,16 @@ def plan_project_preview(store, include_drafts=False, draft_take_id=None, scene_
             if not source.is_file(): raise ValueError(f"Preview file missing for {scene['name']} / {segment['name']}.")
             stat = source.stat(); frames = take["plan"]["new_frames"]
             if not isinstance(frames, int) or frames <= 0: raise ValueError("Invalid delivered take duration.")
-            entries.append({"scene_id": scene["id"], "scene_name": scene["name"], "segment_id": segment["id"], "segment_name": segment["name"],
+            for offset, end in take.get("kept_ranges", [[0, frames]]):
+                count = end - offset
+                entries.append({"scene_id": scene["id"], "scene_name": scene["name"], "segment_id": segment["id"], "segment_name": segment["name"],
                 "take_id": take_id, "take_number": take["number"], "draft": take_id != active_id,
-                "start_frame": project_frame, "end_frame": project_frame + frames, "scene_start_frame": scene_frame,
-                "frames": frames, "source_path": preview["path"], "source_size": stat.st_size, "source_mtime_ns": stat.st_mtime_ns,
+                "start_frame": project_frame, "end_frame": project_frame + count, "scene_start_frame": scene_frame,
+                "frames": count, "source_offset": offset, "edited": take.get("kept_ranges", [[0, frames]]) != [[0, frames]],
+                "source_path": preview["path"], "source_size": stat.st_size, "source_mtime_ns": stat.st_mtime_ns,
                 "latent_sha256": take["latent_sha256"], "width": take["width"], "height": take["height"]})
-            project_frame += frames; scene_frame += frames
+                project_frame += count
+                scene_frame += count
     from .continuation_evidence import apply_ownership
     entries = apply_ownership(store, data, entries) if apply_decode_edge else entries
     plan = {"version": 3, "encoding": "scrub_gop12_v1", "project_id": data["id"], "fps": 24, "audio_sample_rate": 48000, "frames": project_frame,
@@ -92,6 +96,7 @@ def render_project_preview(store, plan):
         own_input = input_index; input_index += 1
         inputs.extend(["-i", str(source)])
         borrowed = entry.get("borrowed_video_tail")
+        offset = entry.get("source_offset", 0)
         # Audio keeps its original ownership and exact sample count. Video alone
         # may borrow preserved context from the next take's FULL decode.
         if borrowed:
@@ -105,9 +110,9 @@ def render_project_preview(store, plan):
             else:
                 filters.append(f"[borrow{index}]null[v{index}]")
         else:
-            normalize(own_input, 0, entry["frames"], f"v{index}")
+            normalize(own_input, offset, offset + entry["frames"], f"v{index}")
         samples = entry["frames"] * 2000
-        filters.append(f"[{own_input}:a:0]aresample=48000,aformat=channel_layouts=stereo,apad,atrim=end_sample={samples},asetpts=N/SR/TB[a{index}]")
+        filters.append(f"[{own_input}:a:0]aresample=48000,aformat=channel_layouts=stereo,apad,atrim=start_sample={offset * 2000}:end_sample={offset * 2000 + samples},asetpts=N/SR/TB[a{index}]")
         pads.append(f"[v{index}][a{index}]")
     filters.append("".join(pads) + f"concat=n={len(pads)}:v=1:a=1[v][a]")
     command = [ffmpeg(), "-y", "-nostdin", "-hide_banner", "-loglevel", "error", *inputs,

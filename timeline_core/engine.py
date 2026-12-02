@@ -84,7 +84,7 @@ def primary(api, packet):
     return api.get_resource_payload(packet, descriptor), descriptor, contract
 
 
-def prepare(api, store, snapshot):
+def prepare(api, store, snapshot, target=None, video_vae=None):
     source = snapshot["source"]
     path = store.asset(source["latent_path"])
     if not path.is_file() or digest(path) != source["latent_sha256"]:
@@ -96,6 +96,11 @@ def prepare(api, store, snapshot):
     api.validate_h3_continuation_compatibility(contract)
     fresh = (snapshot.get("audio_context") or {}).get("mode", "carry") == "fresh"
     import torch
+    if source.get("slice_range"):
+        from .slice_motion import prepare_cut
+        if not fresh or snapshot["plan"]["context_frames"] != 39:
+            raise ValueError("Exact-cut motion requires Fresh audio and 39-frame context.")
+        return prepare_cut(latent, target, video_vae, source, contract)
     handover_source = latent
     if fresh:
         # The reviewed MMH3 adapter rejects zero audio-handover frames. Supply
@@ -331,7 +336,7 @@ def execute(root, project_id, job_id, model, sampler, sigmas, clip, video_vae, a
             freeze_audio_context((snapshot.get("audio_context") or {}).get("mode"), snapshot)
             store.stage(job_id,"preparing_continuation")
             mask_capability(model)
-            latent, source_receipt = prepare(api, store, snapshot)
+            latent, source_receipt = prepare(api, store, snapshot, latent, video_vae)
         from .drift import prepare as prepare_protection, install_sampling as install_protection, validate_sampling as validate_protection
         if (snapshot.get("continuation_protection") or {}).get("applied"):
             store.stage(job_id,"preparing_protection")
@@ -398,7 +403,7 @@ def execute(root, project_id, job_id, model, sampler, sigmas, clip, video_vae, a
         if continuation_check:
             keystone_receipt["protected_av_context_passed"] = continuation_check["passed"]
             continuation_check["policy"] = snapshot["plan"]["mask_profile"]
-            continuation_check["reference"] = protection_receipt.get("preservation_reference","original_source_prefix")
+            continuation_check["reference"] = source_receipt.get("context_reference") or protection_receipt.get("preservation_reference","original_source_prefix")
             atomic_json(store.asset(f"diagnostics/{job_id}/continuation.json"), continuation_check)
             if not continuation_check["passed"]:
                 if keystone_receipt.get("applied") or (snapshot.get("audio_context") or {}).get("mode") == "fresh":

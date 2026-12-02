@@ -185,7 +185,25 @@ class Store:
             state = self._read()
             if state["revision"] != revision:
                 raise Conflict("Project changed. Refresh and retry the action.")
-            if action == "set_reference_image_size":
+            if action == "set_take_slices":
+                take = state["takes"].get(payload.get("take_id"))
+                if not take:
+                    raise ValueError("Select a finalized take.")
+                _, segment = self.segment(state, take["segment_id"])
+                if (segment.get("active_output") or {}).get("take_id") != take["id"]:
+                    raise ValueError("Slice edits require the finalized take.")
+                ranges = payload.get("ranges")
+                if not isinstance(ranges, list) or not ranges:
+                    raise ValueError("Keep at least one frame.")
+                previous_end = 0
+                for pair in ranges:
+                    if (not isinstance(pair, list) or len(pair) != 2
+                            or any(type(frame) is not int for frame in pair)
+                            or not previous_end <= pair[0] < pair[1] <= take["plan"]["new_frames"]):
+                        raise ValueError("Kept slices must be ordered, non-overlapping frame ranges.")
+                    previous_end = pair[1]
+                take["kept_ranges"] = deepcopy(ranges)
+            elif action == "set_reference_image_size":
                 size = payload.get("ref_image_size")
                 if size not in ("match", "max"):
                     raise ValueError("Reference image size must be match or max.")
@@ -444,6 +462,17 @@ class Store:
                     raise ValueError("Cross-scene continuation is not in the first slice.")
                 if continuation == "latent" and take["snapshot"]["profile"]!=profile:raise ValueError("Latent continuation must keep the source generation profile.")
                 source = {k: deepcopy(take[k]) for k in ("id", "segment_id", "scene_id", "latent_path", "latent_sha256", "latent_resource_id", "plan", "width", "height")}
+                ranges = take.get("kept_ranges")
+                if ranges and ranges[-1][1] < take["plan"]["new_frames"]:
+                    if continuation == "video_reference" or settings.get("image_motion_frames", 0):
+                        raise ValueError("For a sliced tail choose Motion latent or Last Frame without short motion.")
+                    start, end = ranges[-1]
+                    for earlier_start, earlier_end in reversed(ranges[:-1]):
+                        if earlier_end != start:
+                            break
+                        start = earlier_start
+                    source["slice_range"] = [start, end]
+                    source["plan"]["delivery"]["end"] = source["plan"]["delivery"]["start"] + ranges[-1][1]
                 if not self.asset(source["latent_path"]).is_file() or digest(self.asset(source["latent_path"])) != source["latent_sha256"]:
                     raise ValueError("Source latent is missing or corrupt.")
             from .project_settings import project_resolution
@@ -462,6 +491,10 @@ class Store:
                 validate_video(profile, source, settings)
             image_motion=settings.get("image_motion_frames",0) if continuation=="last_frame" else 0
             context = settings.get("context", 39) if source and continuation == "latent" else image_motion
+            if source and source.get("slice_range") and continuation == "latent":
+                if profile != "ref2va" or context != 39:
+                    raise ValueError("Motion from an exact cut requires REF2VA with 39-frame context.")
+                settings = {**settings, "audio_context": "fresh", "decode_edge_frames": 0}
             plan = duration(settings.get("seconds", 5), context, video_only=bool(image_motion))
             if source and source["plan"]["sampled_frames"] < context:
                 raise ValueError("The source is shorter than the requested motion context.")
@@ -599,8 +632,11 @@ class Store:
             from .audio_context import freeze as freeze_audio_context
             prior = next((j["snapshot"] for j in reversed(list(state["jobs"].values()))
                 if j["segment_id"] == segment["id"]), binding)
-            snapshot["audio_context"] = freeze_audio_context(settings.get("audio_context",
-                (prior.get("audio_context") or {}).get("mode", "carry") if prior else "carry"), snapshot)
+            audio_mode = settings.get("audio_context",
+                (prior.get("audio_context") or {}).get("mode", "carry") if prior else "carry")
+            if source and source.get("slice_range") and continuation == "latent":
+                audio_mode = "fresh"
+            snapshot["audio_context"] = freeze_audio_context(audio_mode, snapshot)
             if snapshot["audio_context"]["mode"] == "fresh":
                 plan["audio"]["video_overlap_steps"] = plan["audio"]["context_steps"]
                 plan["audio"]["context_steps"] = 0
